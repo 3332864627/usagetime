@@ -61,6 +61,9 @@ _user32.GetUserObjectInformationW.argtypes = [
 UOI_NAME = 2
 DESKTOP_READOBJECTS = 0x0001
 
+# 两次循环间隔超过这个秒数，说明进程被挂起过（睡眠/待机），这段时间不应计入
+SLEEP_GAP = 5.0
+
 
 def _is_locked():
     """判断当前是否处于锁屏 / UAC 安全桌面。
@@ -121,6 +124,7 @@ class WindowMonitor:
         self._buffer_lock = threading.Lock()
         self._flush_interval = 10.0  # 每 10 秒 flush 一次
         self._last_flush = time.time()
+        self._last_iter = None       # 上一轮循环的墙钟时间，用于识别挂起
 
     @property
     def is_paused(self):
@@ -258,13 +262,31 @@ class WindowMonitor:
 
     def _loop(self):
         while self._running:
+            now = time.time()
+            gap = now - self._last_iter if self._last_iter is not None else 0.0
+            self._last_iter = now
+
             if self._paused:
                 time.sleep(self.poll_interval)
                 continue
 
+            # 进程被挂起过（睡眠/待机）：结算到挂起前，挂起期间不计时
+            if gap > SLEEP_GAP:
+                cutoff = now - gap
+                if self._was_idle:
+                    self._flush_idle(self._idle_start, cutoff)
+                    self._was_idle = False
+                else:
+                    self._flush_current(cutoff)
+                self._flush_to_db()
+                self._last_hwnd = None
+                self._last_app = None
+                self._last_title = None
+                self._last_exe = None
+                self._last_start = None
+
             # 锁屏 / UAC 安全桌面：先结算，再停表；解锁后靠 _last_hwnd=None 重新起算
             if _is_locked():
-                now = time.time()
                 if self._was_idle:
                     self._flush_idle(self._idle_start, now)
                     self._was_idle = False
