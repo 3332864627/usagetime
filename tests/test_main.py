@@ -1,7 +1,11 @@
+import os
+import sqlite3
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import main
+import storage
 
 
 class SingleInstanceTests(unittest.TestCase):
@@ -24,6 +28,38 @@ class SingleInstanceTests(unittest.TestCase):
 
         self.assertEqual(handle, 123)
         kernel32.CloseHandle.assert_not_called()
+
+
+class DatabaseInitTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.original_db_path = storage.DB_PATH
+        self.addCleanup(setattr, storage, "DB_PATH", self.original_db_path)
+        self.addCleanup(storage.close_conn)
+        storage.DB_PATH = os.path.join(self.temp_dir.name, "usage.db")
+
+    def test_healthy_database_needs_no_backup(self):
+        self.assertIsNone(main._init_database())
+        self.assertTrue(os.path.exists(storage.DB_PATH))
+
+    def test_corrupt_database_is_backed_up_and_recreated(self):
+        with open(storage.DB_PATH, "wb") as fh:
+            fh.write(b"not a database" * 64)
+
+        backup = main._init_database()
+
+        self.assertIsNotNone(backup)
+        self.assertTrue(os.path.exists(backup))
+        self.assertTrue(os.path.exists(storage.DB_PATH))
+        self.assertEqual(storage.get_setting("idle_threshold"), "300")
+        self.assertEqual(storage.get_daily_total("2026-08-10"), 0)
+
+    def test_corrupt_error_is_distinguished_from_locked_error(self):
+        self.assertFalse(main._is_corrupt_error(
+            sqlite3.OperationalError("database is locked")))
+        self.assertTrue(main._is_corrupt_error(
+            sqlite3.DatabaseError("file is not a database")))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from storage import (
     clear_all_data, get_ignored_apps,
     add_ignored_app, remove_ignored_app,
     get_setting, set_setting, get_display_name,
+    get_all_app_names,
 )
 from icons import get_icon
 
@@ -607,6 +608,7 @@ class Dashboard(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.monitor = monitor
+        self.tray = None           # 由 TrayApp 创建后回填，用于状态同步
         self._current_tab = "daily"
         self._icon_cache = {}
         self._view_date = date.today()
@@ -905,7 +907,7 @@ class Dashboard(QWidget):
 
         items = [
             ("✓", "所有数据仅存储在本地，不上传至任何服务器"),
-            ("✓", "不收集任何个人信息、键盘输入或屏幕截图"),
+            ("✓", "不记录键盘输入，不截屏；窗口标题可在下方关闭"),
             ("✓", "不联网，无任何网络请求"),
             ("✓", "关闭软件后不会在后台运行任何数据采集"),
         ]
@@ -1008,6 +1010,38 @@ class Dashboard(QWidget):
 
         lay.addWidget(auto_card)
 
+        # ── 窗口标题 ──
+        title_card = _Card()
+        title_lay = QVBoxLayout(title_card)
+        title_lay.setContentsMargins(20, 18, 20, 18)
+        title_lay.setSpacing(8)
+
+        title_title = QLabel("  窗口标题")
+        title_title.setFont(_font(13, True))
+        title_title.setStyleSheet(f"color:{TEXT};")
+        title_lay.addWidget(title_title)
+
+        title_desc = QLabel("开启后会记录每个窗口的标题（含文件名、聊天对象名等），关闭后只统计应用与时长")
+        title_desc.setFont(_font(11))
+        title_desc.setStyleSheet(f"color:{GRAY};")
+        title_desc.setWordWrap(True)
+        title_lay.addWidget(title_desc)
+
+        self.chk_save_title = QCheckBox("记录窗口标题")
+        self.chk_save_title.setFont(_font(11))
+        self.chk_save_title.setStyleSheet(
+            f"QCheckBox{{color:{TEXT};spacing:8px;}}"
+            f"QCheckBox::indicator{{width:16px;height:16px;border-radius:8px;"
+            f"border:2px solid {BORDER};background:white;}}"
+            f"QCheckBox::indicator:checked{{background:{ACCENT};border-color:{ACCENT};}}"
+        )
+        self.chk_save_title.setChecked(
+            get_setting("save_window_title", "0") == "1")
+        self.chk_save_title.toggled.connect(self._on_save_title_toggled)
+        title_lay.addWidget(self.chk_save_title)
+
+        lay.addWidget(title_card)
+
         lay.addStretch()
         return widget
 
@@ -1048,6 +1082,22 @@ class Dashboard(QWidget):
             else:
                 disable_autostart()
             set_setting("autostart", "1" if checked else "0")
+        except Exception:
+            pass
+        self._sync_tray()
+
+    def _on_save_title_toggled(self, checked):
+        set_setting("save_window_title", "1" if checked else "0")
+
+    # ── 与托盘菜单的状态同步 ──────────────────────────────────
+
+    def _sync_tray(self):
+        """面板里的操作同步到托盘菜单（暂停状态、开机自启勾选）。"""
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        try:
+            tray.sync_from_dashboard()
         except Exception:
             pass
 
@@ -1177,7 +1227,8 @@ class Dashboard(QWidget):
         week_total = sum(d["total_seconds"] for d in week_stats)
 
         is_this_week = week_end >= date.today()
-        self.lbl_day.setText("本周" if is_this_week else "本周")
+        # 翻到过去的周时不再叫"本周"（两个分支原本写的是同一个字符串）
+        self.lbl_day.setText("本周" if is_this_week else "近7天")
         self.lbl_date.setText(f"{week_start.month}月{week_start.day}日 - {week_end.month}月{week_end.day}日")
         self.lbl_total.setText(format_duration_short(week_total))
         self.lbl_apps.setText(f"{len(app_stats)} 个应用")
@@ -1314,6 +1365,7 @@ class Dashboard(QWidget):
         else:
             self.monitor.pause()
         self._update_pause_button()
+        self._sync_tray()
 
     def _update_pause_button(self):
         if self.monitor and self.monitor.is_paused:
@@ -1328,18 +1380,38 @@ class Dashboard(QWidget):
                 f"border-radius:8px;padding:0 14px;font-size:12px;}}"
                 f"QPushButton:hover{{color:{TEXT};}}")
 
+    def sync_from_tray(self):
+        """托盘菜单里的操作同步回面板（暂停按钮、自启勾选框）。"""
+        self._update_pause_button()
+        try:
+            from autostart import is_autostart_enabled
+            enabled = is_autostart_enabled()
+        except Exception:
+            enabled = False
+        if self.chk_autostart.isChecked() != enabled:
+            self.chk_autostart.blockSignals(True)
+            self.chk_autostart.setChecked(enabled)
+            self.chk_autostart.blockSignals(False)
+
     def _clear_data(self):
         ret = QMessageBox.question(
             self, "确认清空", "确定要清空所有统计数据吗？此操作不可恢复。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ret == QMessageBox.Yes:
+            # 先丢采集缓冲再清库：顺序反过来，采集线程可能在两步之间把旧片段写回
+            # 内存缓冲里还没落库的片段（否则清空后 10 秒内又会被写回库里，看起来像"数据复活"）
+            if self.monitor is not None:
+                try:
+                    self.monitor.clear_buffer()
+                except Exception:
+                    pass
             clear_all_data()
             self._refresh()
 
     def _show_ignore_dialog(self):
         dlg = QDialog(self)
         dlg.setWindowTitle("忽略列表")
-        dlg.setMinimumWidth(320)
+        dlg.setMinimumSize(360, 420)
         dlg.setStyleSheet(
             f"QDialog{{background:{BG};}}"
             f"QLabel{{color:{TEXT};font-size:13px;}}"
@@ -1352,28 +1424,54 @@ class Dashboard(QWidget):
         lbl.setFont(_font(13))
         lay.addWidget(lbl)
 
-        all_stats = get_stats()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        inner_lay = QVBoxLayout(inner)
+        inner_lay.setContentsMargins(0, 0, 0, 0)
+        inner_lay.setSpacing(6)
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+
         ignored = get_ignored_apps()
-        for s in all_stats:
-            cb = QLabel(s["display_name"])
-            cb.setFont(_font(13))
-            cb_name = s["app_name"]
-            is_ignored = cb_name.lower() in ignored
+        # 列出历史上出现过的全部应用（不只今天），并补上已忽略但已无片段的，
+        # 否则昨天用过、今天没用的应用既无法忽略、也无法取消忽略
+        names = list(dict.fromkeys(
+            get_all_app_names() + sorted(ignored)))
+
+        if not names:
+            empty = QLabel("暂无应用数据")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet(f"color:{MUTED};padding:20px;")
+            inner_lay.addWidget(empty)
+
+        for app_name in names:
+            is_ignored = app_name.lower() in ignored
+            name_lbl = QLabel(get_display_name(app_name) or app_name)
+            name_lbl.setFont(_font(13))
+            name_lbl.setToolTip(app_name)
             toggle_btn = QPushButton("已忽略" if is_ignored else "忽略")
             toggle_btn.setFixedHeight(28)
+            toggle_btn.setCursor(Qt.PointingHandCursor)
+            toggle_btn.setProperty("ignored", is_ignored)
             toggle_btn.setStyleSheet(
                 f"QPushButton{{background:{RED if is_ignored else CARD};"
-                f"color:white;border:none;border-radius:6px;"
+                f"color:{'white' if is_ignored else TEXT};"
+                f"border:none;border-radius:6px;"
                 f"padding:0 12px;font-size:12px;}}")
             row = QHBoxLayout()
-            row.addWidget(cb)
+            row.addWidget(name_lbl)
             row.addStretch()
             row.addWidget(toggle_btn)
 
-            def make_toggle(name, btn, is_ign):
+            def make_toggle(name, btn):
                 def toggle():
-                    if is_ign:
+                    # 读按钮当前状态而不是创建时的闭包值，否则点过一次后永远只能"忽略"
+                    if btn.property("ignored"):
                         remove_ignored_app(name)
+                        btn.setProperty("ignored", False)
                         btn.setText("忽略")
                         btn.setStyleSheet(
                             f"QPushButton{{background:{CARD};color:{TEXT};"
@@ -1381,15 +1479,20 @@ class Dashboard(QWidget):
                             f"padding:0 12px;font-size:12px;}}")
                     else:
                         add_ignored_app(name)
+                        btn.setProperty("ignored", True)
                         btn.setText("已忽略")
                         btn.setStyleSheet(
                             f"QPushButton{{background:{RED};color:white;"
                             f"border:none;border-radius:6px;"
                             f"padding:0 12px;font-size:12px;}}")
+                    # 立即刷新面板，不用切 Tab 才生效
+                    self._refresh()
                 return toggle
 
-            toggle_btn.clicked.connect(make_toggle(cb_name, toggle_btn, is_ignored))
-            lay.addLayout(row)
+            toggle_btn.clicked.connect(make_toggle(app_name, toggle_btn))
+            inner_lay.addLayout(row)
+
+        inner_lay.addStretch()
 
         btn_box = QPushButton("关闭")
         btn_box.setStyleSheet(

@@ -107,5 +107,79 @@ class StorageDateTests(unittest.TestCase):
         self.assertEqual(storage.get_stats("2026-08-10"), [])
 
 
+class IgnoredAndConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.original_db_path = storage.DB_PATH
+        self.addCleanup(setattr, storage, "DB_PATH", self.original_db_path)
+        self.addCleanup(storage.close_conn)
+        storage.DB_PATH = os.path.join(self.temp_dir.name, "usage.db")
+        storage.init_db()
+
+    def _record(self, app, start, end, duration):
+        storage.record_fragment(app, app, f"C:/{app}", start, end, duration)
+
+    def test_ignored_apps_are_excluded_from_all_stats_queries(self):
+        self._record("a.exe", "2026-08-10T10:00:00", "2026-08-10T10:01:00", 60.0)
+        self._record("b.exe", "2026-08-10T10:01:00", "2026-08-10T10:02:00", 60.0)
+        self._record("b.exe", "2026-08-11T10:00:00", "2026-08-11T10:01:00", 60.0)
+        storage.add_ignored_app("b.exe")
+
+        self.assertEqual(
+            [s["app_name"] for s in storage.get_stats("2026-08-10")], ["a.exe"])
+        self.assertEqual(storage.get_daily_total("2026-08-10"), 60.0)
+        self.assertEqual(
+            [d["total_seconds"] for d in storage.get_week_stats("2026-08-11")],
+            [0, 0, 0, 0, 0, 60.0, 0],
+        )
+        self.assertEqual(
+            [s["app_name"] for s in storage.get_week_app_stats("2026-08-11")],
+            ["a.exe"])
+        self.assertEqual(
+            [d["total_seconds"] for d in storage.get_month_stats("2026-08-11")],
+            [0.0] * 9 + [60.0, 0.0],
+        )
+        self.assertEqual(
+            [s["app_name"] for s in storage.get_month_app_stats("2026-08-11")],
+            ["a.exe"])
+        self.assertEqual(storage.get_hourly_stats("2026-08-10")[10], 60.0)
+        self.assertEqual(storage.get_hourly_stats("2026-08-11"), [0.0] * 24)
+
+    def test_app_usage_and_fragments_use_the_same_rounded_duration(self):
+        self._record(
+            "a.exe", "2026-08-10T10:00:00", "2026-08-10T10:00:01.234000", 1.234)
+        self._record(
+            "a.exe", "2026-08-10T10:00:02", "2026-08-10T10:00:03.234000", 1.234)
+
+        fragments = storage.get_fragments_for_date("2026-08-10")
+        self.assertEqual(
+            [f["duration_seconds"] for f in fragments], [1.23, 1.23])
+        self.assertAlmostEqual(storage.get_daily_total("2026-08-10"), 2.46)
+
+    def test_rule_changes_are_visible_to_subsequent_rule_reads(self):
+        storage.get_app_rules()   # 先把规则缓存填上
+        storage.add_app_rule("child.exe", "parent.exe", "Parent")
+        self.assertEqual(storage.get_app_rules()["child.exe"], "parent.exe")
+        storage.remove_app_rule("child.exe")
+        # 缓存里也要同步失效，而不是等下次规则变更
+        self.assertIsNone(storage.get_app_rules().get("child.exe"))
+
+    def test_corrupt_db_can_be_backed_up_and_recreated(self):
+        storage.close_conn()
+        with open(storage.DB_PATH, "wb") as fh:
+            fh.write(b"this is not a sqlite database" * 100)
+        with self.assertRaises(storage.sqlite3.DatabaseError):
+            storage.init_db()
+
+        backup = storage.backup_corrupt_db()
+
+        self.assertTrue(os.path.exists(backup))
+        self.assertFalse(os.path.exists(storage.DB_PATH))
+        storage.init_db()
+        self.assertEqual(storage.get_daily_total("2026-08-10"), 0)
+        self.assertEqual(storage.get_setting("idle_threshold"), "300")
+
+
 if __name__ == "__main__":
     unittest.main()

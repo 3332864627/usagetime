@@ -147,7 +147,8 @@ _FALLBACK_COLORS = {
 def _extract_icon_iimagelist(exe_path, size=32):
     """Extract icon via IImageList for high quality."""
     sfi = SHFILEINFO()
-    flags = SHGFI_SYSICONINDEX | SHGFI_ICON
+    # 只要图标索引，不要 SHGFI_ICON：否则返回的 hIcon 没人销毁，每提取一次漏一个句柄
+    flags = SHGFI_SYSICONINDEX
     result = shell32.SHGetFileInfoW(exe_path, 0, ctypes.byref(sfi),
                                     ctypes.sizeof(sfi), flags)
 

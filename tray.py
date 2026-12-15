@@ -81,22 +81,45 @@ class TrayApp(QSystemTrayIcon):
         if self.dashboard is None:
             from dashboard import Dashboard
             self.dashboard = Dashboard(self.monitor)
-        self.dashboard._refresh()
+            self.dashboard.tray = self
+        self.dashboard.sync_from_tray()
         self.dashboard.show()
         self.dashboard.raise_()
         self.dashboard.activateWindow()
+        try:
+            self.dashboard._refresh()
+        except Exception:
+            # 刷新失败（如 DB 被占用）也不能让面板打不开
+            pass
 
     def _toggle_pause(self):
         if self.monitor.is_paused:
             self.monitor.resume()
-            self.act_pause.setText("暂停统计")
         else:
             self.monitor.pause()
-            self.act_pause.setText("继续统计")
+        self.sync_from_dashboard()
+        if self.dashboard is not None:
+            self.dashboard.sync_from_tray()
 
     def _toggle_autostart(self):
         enabled = toggle_autostart()
         self.act_autostart.setChecked(enabled)
+        try:
+            from storage import set_setting
+            set_setting("autostart", "1" if enabled else "0")
+        except Exception:
+            pass
+        if self.dashboard is not None:
+            self.dashboard.sync_from_tray()
+
+    def sync_from_dashboard(self):
+        """面板里的操作（暂停、自启）同步到托盘菜单，避免两处显示不一致。"""
+        try:
+            self.act_pause.setText(
+                "继续统计" if self.monitor.is_paused else "暂停统计")
+            self.act_autostart.setChecked(is_autostart_enabled())
+        except Exception:
+            pass
 
     def _on_activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:

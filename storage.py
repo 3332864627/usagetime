@@ -122,9 +122,13 @@ def _get_conn():
         conn = None
     if conn is None:
         conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            conn.close()   # 初始化失败别把连接/文件句柄留着
+            raise
         _local.conn = conn
         _local.path = DB_PATH
     try:
@@ -239,6 +243,17 @@ def init_db():
         )
 
 
+def backup_corrupt_db():
+    """把损坏的库文件（连同 -wal/-shm）改名备份，返回备份路径。"""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = f"{DB_PATH}.corrupt-{stamp}"
+    for suffix in ("", "-wal", "-shm"):
+        src = DB_PATH + suffix
+        if os.path.exists(src):
+            os.replace(src, backup + suffix)
+    return backup
+
+
 # ── 设置 ──────────────────────────────────────────────────────
 
 def get_setting(key, default=None):
@@ -280,14 +295,18 @@ def get_app_rules():
     global _app_groups_cache
     if _app_groups_cache is not None:
         return _app_groups_cache
-    rules = dict(_DEFAULT_APP_GROUPS)
-    with _get_conn() as conn:
-        rows = conn.execute(
-            "SELECT child_name, parent_name FROM app_rules"
-        ).fetchall()
-    for r in rows:
-        rules[r["child_name"].lower()] = r["parent_name"].lower()
-    _app_groups_cache = rules
+    # 加锁读库+回填缓存：避免与 add/remove_app_rule 并发时把旧规则读回缓存
+    with _lock:
+        if _app_groups_cache is not None:
+            return _app_groups_cache
+        rules = dict(_DEFAULT_APP_GROUPS)
+        with _get_conn() as conn:
+            rows = conn.execute(
+                "SELECT child_name, parent_name FROM app_rules"
+            ).fetchall()
+        for r in rows:
+            rules[r["child_name"].lower()] = r["parent_name"].lower()
+        _app_groups_cache = rules
     return rules
 
 
@@ -319,25 +338,27 @@ def get_app_rules_with_display():
 
 def add_app_rule(child_name, parent_name, display_name=None):
     global _app_groups_cache
-    _app_groups_cache = None
-    _name_cache.clear()   # 规则变了，显示名缓存作废
     with _lock, _get_conn() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO app_rules (child_name, parent_name, display_name)
                VALUES (?, ?, ?)""",
             (child_name.lower(), parent_name.lower(), display_name),
         )
+    # 必须在提交之后再失效：先失效会被采集线程把旧规则读回缓存
+    _app_groups_cache = None
+    _name_cache.clear()   # 规则变了，显示名缓存作废
 
 
 def remove_app_rule(child_name):
     global _app_groups_cache
-    _app_groups_cache = None
-    _name_cache.clear()   # 规则变了，显示名缓存作废
     with _lock, _get_conn() as conn:
         conn.execute(
             "DELETE FROM app_rules WHERE child_name = ?",
             (child_name.lower(),),
         )
+    # 同 add_app_rule：提交后再失效缓存
+    _app_groups_cache = None
+    _name_cache.clear()   # 规则变了，显示名缓存作废
 
 
 # ── 崩溃恢复 ──────────────────────────────────────────────────
@@ -410,7 +431,9 @@ def record_fragments_batch(fragments):
     with _lock, _get_conn() as conn:
         for original in fragments:
             for f in _split_fragment_by_day(original):
-                if f["duration"] < 0.5:
+                # 统一按落库精度四舍五入，保证 app_usage 与 usage_fragments 求和一致
+                duration = round(f["duration"], 2)
+                if duration < 0.5:
                     continue
                 title = f.get("window_title") if save_title else None
                 fragment_date = f["date"]
@@ -421,7 +444,7 @@ def record_fragments_batch(fragments):
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (fragment_date, f["app_name"], title,
                      f.get("exe_path", ""), f["start_time"], f["end_time"],
-                     round(f["duration"], 2), 1 if f.get("is_idle") else 0),
+                     duration, 1 if f.get("is_idle") else 0),
                 )
                 if not f.get("is_idle"):
                     conn.execute(
@@ -431,8 +454,8 @@ def record_fragments_batch(fragments):
                            ON CONFLICT(date, app_name)
                            DO UPDATE SET total_seconds = total_seconds + ?,
                                          session_count = session_count + 1""",
-                        (fragment_date, f["app_name"], f["duration"],
-                         f["duration"]),
+                        (fragment_date, f["app_name"], duration,
+                         duration),
                     )
 
 
@@ -584,19 +607,33 @@ def _merge_rows(rows, recent_paths=None):
     return sorted(merged.values(), key=lambda x: x["total_seconds"], reverse=True)
 
 
+def _ignored_clause():
+    """返回 (SQL 片段, 参数)：把已忽略的应用排除出统计。
+
+    忽略列表的语义是"不计入统计"，所以列表和总时长都要一起过滤，
+    否则点完"忽略"后已有数据仍显示在榜单上，与弹窗文案不符。
+    """
+    names = sorted(get_ignored_apps())
+    if not names:
+        return "", []
+    ph = ",".join("?" * len(names))
+    return f" AND LOWER(app_name) NOT IN ({ph})", names
+
+
 def get_stats(target_date=None):
     if target_date is None:
         target_date = date.today().isoformat()
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT LOWER(app_name) as app_name,
+            f"""SELECT LOWER(app_name) as app_name,
                       SUM(total_seconds) as total_seconds,
                       SUM(session_count) as session_count
                FROM app_usage
-               WHERE date = ?
+               WHERE date = ?{clause}
                GROUP BY LOWER(app_name)
                ORDER BY total_seconds DESC""",
-            (target_date,),
+            [target_date] + extra,
         ).fetchall()
     return _merge_rows(rows)
 
@@ -604,10 +641,12 @@ def get_stats(target_date=None):
 def get_daily_total(target_date=None):
     if target_date is None:
         target_date = date.today().isoformat()
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         row = conn.execute(
-            "SELECT COALESCE(SUM(total_seconds), 0) as t FROM app_usage WHERE date = ?",
-            (target_date,),
+            f"SELECT COALESCE(SUM(total_seconds), 0) as t FROM app_usage "
+            f"WHERE date = ?{clause}",
+            [target_date] + extra,
         ).fetchone()
     return row["t"]
 
@@ -625,14 +664,15 @@ def get_week_stats(start_date=None):
         start_date = date.today().isoformat()
     d = date.fromisoformat(start_date)
     week_start = d - timedelta(days=6)
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT date, SUM(total_seconds) as total_seconds
+            f"""SELECT date, SUM(total_seconds) as total_seconds
                FROM app_usage
-               WHERE date >= ? AND date <= ?
+               WHERE date >= ? AND date <= ?{clause}
                GROUP BY date
                ORDER BY date""",
-            (week_start.isoformat(), start_date),
+            [week_start.isoformat(), start_date] + extra,
         ).fetchall()
     result = {r["date"]: r["total_seconds"] for r in rows}
     days = []
@@ -648,16 +688,17 @@ def get_week_app_stats(start_date=None):
         start_date = date.today().isoformat()
     d = date.fromisoformat(start_date)
     week_start = d - timedelta(days=6)
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT LOWER(app_name) as app_name,
+            f"""SELECT LOWER(app_name) as app_name,
                       SUM(total_seconds) as total_seconds,
                       COUNT(DISTINCT date) as days_used
                FROM app_usage
-               WHERE date >= ? AND date <= ?
+               WHERE date >= ? AND date <= ?{clause}
                GROUP BY LOWER(app_name)
                ORDER BY total_seconds DESC""",
-            (week_start.isoformat(), start_date),
+            [week_start.isoformat(), start_date] + extra,
         ).fetchall()
     return _merge_rows(rows)
 
@@ -668,14 +709,15 @@ def get_month_stats(end_date=None):
         end_date = date.today().isoformat()
     d = date.fromisoformat(end_date)
     month_start = d.replace(day=1)
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT date, SUM(total_seconds) as total_seconds
+            f"""SELECT date, SUM(total_seconds) as total_seconds
                FROM app_usage
-               WHERE date >= ? AND date <= ?
+               WHERE date >= ? AND date <= ?{clause}
                GROUP BY date
                ORDER BY date""",
-            (month_start.isoformat(), end_date),
+            [month_start.isoformat(), end_date] + extra,
         ).fetchall()
     result = {r["date"]: r["total_seconds"] for r in rows}
     days = []
@@ -693,16 +735,17 @@ def get_month_app_stats(end_date=None):
         end_date = date.today().isoformat()
     d = date.fromisoformat(end_date)
     month_start = d.replace(day=1)
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT LOWER(app_name) as app_name,
+            f"""SELECT LOWER(app_name) as app_name,
                       SUM(total_seconds) as total_seconds,
                       COUNT(DISTINCT date) as days_used
                FROM app_usage
-               WHERE date >= ? AND date <= ?
+               WHERE date >= ? AND date <= ?{clause}
                GROUP BY LOWER(app_name)
                ORDER BY total_seconds DESC""",
-            (month_start.isoformat(), end_date),
+            [month_start.isoformat(), end_date] + extra,
         ).fetchall()
     return _merge_rows(rows)
 
@@ -740,6 +783,22 @@ def get_ignored_apps():
     with _get_conn() as conn:
         rows = conn.execute("SELECT app_name FROM ignored_apps").fetchall()
     return {r["app_name"].lower() for r in rows}
+
+
+def get_all_app_names(limit=500):
+    """返回历史上出现过的所有应用名（按累计时长降序）。
+
+    忽略列表用它而不是当天的 get_stats()：否则昨天用过、今天没用的应用
+    会在弹窗里消失，既无法忽略也无法取消忽略。
+    """
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT app_name, SUM(duration_seconds) AS s "
+            "FROM usage_fragments WHERE is_idle = 0 "
+            "GROUP BY app_name ORDER BY s DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [r["app_name"] for r in rows]
 
 
 def add_ignored_app(app_name):
@@ -794,13 +853,14 @@ def get_hourly_stats(target_date=None):
     """获取某天 24 小时的使用统计，返回 [秒数] * 24，每小时上限 3600 秒。"""
     if target_date is None:
         target_date = date.today().isoformat()
+    clause, extra = _ignored_clause()
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT start_time, end_time, duration_seconds, is_idle
+            f"""SELECT start_time, end_time, duration_seconds, is_idle
                FROM usage_fragments
-               WHERE date = ? AND is_idle = 0
+               WHERE date = ? AND is_idle = 0{clause}
                ORDER BY start_time""",
-            (target_date,),
+            [target_date] + extra,
         ).fetchall()
 
     hourly = [0.0] * 24
