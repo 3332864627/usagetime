@@ -180,6 +180,46 @@ class IgnoredAndConsistencyTests(unittest.TestCase):
         self.assertEqual(storage.get_daily_total("2026-08-10"), 0)
         self.assertEqual(storage.get_setting("idle_threshold"), "300")
 
+    def test_recent_exe_paths_follow_the_latest_fragment(self):
+        self._record("a.exe", "2026-08-10T10:00:00", "2026-08-10T10:01:00", 60.0)
+        storage.record_fragment(
+            "a.exe", "A", "D:/other/a.exe",
+            "2026-08-10T10:01:00", "2026-08-10T10:02:00", 60.0,
+        )
+        self.assertEqual(
+            [r["exe_path"] for r in storage._get_recent_exe_paths()],
+            ["D:/other/a.exe", "C:/a.exe"],
+        )
+        # 回到旧路径时，旧路径重新排到最前
+        storage.record_fragment(
+            "a.exe", "A", "C:/a.exe",
+            "2026-08-10T10:02:00", "2026-08-10T10:03:00", 60.0,
+        )
+        self.assertEqual(
+            [r["exe_path"] for r in storage._get_recent_exe_paths()],
+            ["C:/a.exe", "D:/other/a.exe"],
+        )
+
+    def test_app_meta_backfills_existing_fragments_on_upgrade(self):
+        self._record(
+            "legacy.exe", "2026-08-10T10:00:00", "2026-08-10T10:01:00", 60.0)
+        # 模拟老版本数据库：app_meta 还没有数据，也没写过回填标记
+        with storage._lock, storage._get_conn() as conn:
+            conn.execute("DELETE FROM app_meta")
+            conn.execute("DELETE FROM settings WHERE key = 'app_meta_ready'")
+
+        storage.init_db()
+
+        self.assertEqual(
+            [r["app_name"] for r in storage._get_recent_exe_paths()],
+            ["legacy.exe"],
+        )
+
+    def test_clear_all_data_clears_app_meta(self):
+        self._record("a.exe", "2026-08-10T10:00:00", "2026-08-10T10:01:00", 60.0)
+        storage.clear_all_data()
+        self.assertEqual(storage._get_recent_exe_paths(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

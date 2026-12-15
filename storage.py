@@ -203,6 +203,16 @@ def init_db():
                 value TEXT NOT NULL
             )
         """)
+        # 应用画像：每个 (应用, exe 路径) 最近一次出现的片段 id。
+        # 排行榜查图标/合并规则只需要这几十到几百行，避免每次刷新都全表扫 usage_fragments。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_meta (
+                app_name TEXT NOT NULL,
+                exe_path TEXT NOT NULL,
+                last_id INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (app_name, exe_path)
+            )
+        """)
         # 初始化默认设置
         defaults = {
             "save_window_title": "0",
@@ -214,6 +224,21 @@ def init_db():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (k, v),
+            )
+        # 老库首次升级：从已有片段一次性回填 app_meta，之后由写入路径增量维护
+        ready = conn.execute(
+            "SELECT value FROM settings WHERE key = 'app_meta_ready'"
+        ).fetchone()
+        if not ready:
+            conn.execute("""
+                INSERT OR REPLACE INTO app_meta (app_name, exe_path, last_id)
+                SELECT LOWER(app_name), exe_path, MAX(id)
+                FROM usage_fragments
+                WHERE exe_path IS NOT NULL AND TRIM(exe_path) != ''
+                GROUP BY LOWER(app_name), exe_path
+            """)
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_meta_ready', '1')"
             )
         # 始终补齐新版本加入的默认规则，已有自定义规则不会被覆盖。
         for child, parent in _DEFAULT_APP_GROUPS.items():
@@ -239,6 +264,10 @@ def init_db():
         )
         conn.execute(
             f"DELETE FROM app_usage WHERE LOWER(app_name) IN ({placeholders})",
+            self_apps,
+        )
+        conn.execute(
+            f"DELETE FROM app_meta WHERE LOWER(app_name) IN ({placeholders})",
             self_apps,
         )
 
@@ -437,7 +466,7 @@ def record_fragments_batch(fragments):
                     continue
                 title = f.get("window_title") if save_title else None
                 fragment_date = f["date"]
-                conn.execute(
+                cur = conn.execute(
                     """INSERT INTO usage_fragments
                        (date, app_name, window_title, exe_path,
                         start_time, end_time, duration_seconds, is_idle)
@@ -446,6 +475,15 @@ def record_fragments_batch(fragments):
                      f.get("exe_path", ""), f["start_time"], f["end_time"],
                      duration, 1 if f.get("is_idle") else 0),
                 )
+                exe_path = f.get("exe_path") or ""
+                if exe_path.strip():
+                    conn.execute(
+                        """INSERT INTO app_meta (app_name, exe_path, last_id)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT(app_name, exe_path)
+                           DO UPDATE SET last_id = excluded.last_id""",
+                        (f["app_name"].lower(), exe_path, cur.lastrowid),
+                    )
                 if not f.get("is_idle"):
                     conn.execute(
                         """INSERT INTO app_usage
@@ -543,15 +581,13 @@ def _extract_display_name(app_name):
 
 
 def _get_recent_exe_paths():
-    """返回每个应用记录过的可执行文件路径，最近路径排在前面。"""
+    """返回每个应用记录过的可执行文件路径，最近路径排在前面。
+
+    读 app_meta（写入片段时增量维护），不再全表扫描 usage_fragments。
+    """
     with _get_conn() as conn:
         rows = conn.execute(
-            """SELECT LOWER(app_name) AS app_name, exe_path,
-                      MAX(id) AS last_id
-               FROM usage_fragments
-               WHERE exe_path IS NOT NULL AND TRIM(exe_path) != ''
-               GROUP BY LOWER(app_name), exe_path
-               ORDER BY last_id DESC"""
+            "SELECT app_name, exe_path, last_id FROM app_meta ORDER BY last_id DESC"
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -823,6 +859,7 @@ def clear_all_data():
     with _lock, _get_conn() as conn:
         conn.execute("DELETE FROM usage_fragments")
         conn.execute("DELETE FROM app_usage")
+        conn.execute("DELETE FROM app_meta")
 
 
 # ── 格式化 ────────────────────────────────────────────────────

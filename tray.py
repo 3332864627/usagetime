@@ -2,7 +2,7 @@ import os
 
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 from autostart import is_autostart_enabled, toggle_autostart
 
@@ -77,17 +77,48 @@ class TrayApp(QSystemTrayIcon):
         self.setContextMenu(menu)
         self.activated.connect(self._on_activated)
 
-    def _show_dashboard(self):
+        # 启动后在空闲时预热面板，避免第一次点"查看统计"、第一次切 本周/本月 时卡顿
+        self._prewarm_timer = QTimer(self)
+        self._prewarm_timer.setSingleShot(True)
+        self._prewarm_timer.timeout.connect(self.prewarm_dashboard)
+        self._prewarm_timer.start(2500)
+
+    def _ensure_dashboard(self):
         if self.dashboard is None:
             from dashboard import Dashboard
             self.dashboard = Dashboard(self.monitor)
             self.dashboard.tray = self
-        self.dashboard.sync_from_tray()
-        self.dashboard.show()
-        self.dashboard.raise_()
-        self.dashboard.activateWindow()
+        return self.dashboard
+
+    def prewarm_dashboard(self):
+        """提前建好面板控件、解析图标/显示名，并预取三个页签的数据。
+
+        冷启动时这些一次性工作约 2~3 秒（首次进程扫描、快捷方式扫描、图标提取），
+        放到空闲时做掉，之后打开面板和切换 今日/本周/本月 都只剩毫秒级查询。
+        """
+        if self.dashboard is not None and self.dashboard.isVisible():
+            return
         try:
-            self.dashboard._refresh()
+            dashboard = self._ensure_dashboard()
+            if dashboard.isVisible():
+                return
+            for tab in ("weekly", "month", "daily"):
+                dashboard._switch_tab(tab)
+            dashboard.sync_from_tray()
+        except Exception:
+            pass
+
+    def _show_dashboard(self):
+        try:
+            dashboard = self._ensure_dashboard()
+        except Exception:
+            return
+        dashboard.sync_from_tray()
+        dashboard.show()
+        dashboard.raise_()
+        dashboard.activateWindow()
+        try:
+            dashboard._refresh()
         except Exception:
             # 刷新失败（如 DB 被占用）也不能让面板打不开
             pass
