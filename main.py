@@ -9,6 +9,7 @@ if getattr(sys, 'frozen', False):
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import storage
@@ -18,6 +19,8 @@ from tray import TrayApp, _create_tray_icon
 
 
 _INSTANCE_MUTEX_NAME = "Local\\DABIAN-afk.UsageTracker"
+# 第二次启动时用它通知已运行的实例把面板弹出来
+_SHOW_EVENT_NAME = "Local\\DABIAN-afk.UsageTracker.Show"
 
 
 def _acquire_single_instance():
@@ -31,6 +34,43 @@ def _acquire_single_instance():
         kernel32.CloseHandle(handle)
         return None
     return handle
+
+
+def _create_show_event():
+    """创建自动复位的显示事件，供第二个实例 SetEvent 唤醒。"""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
+                                      wintypes.BOOL, wintypes.LPCWSTR]
+    return kernel32.CreateEventW(None, False, False, _SHOW_EVENT_NAME)
+
+
+def _signal_existing_instance():
+    """已有实例在运行时，通知它把面板显示出来。"""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                    wintypes.LPCWSTR]
+    kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenEventW(0x0002, False, _SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        kernel32.SetEvent(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+    return True
+
+
+def _consume_show_signal(handle):
+    """非阻塞检查显示事件是否被触发（WAIT_OBJECT_0 == 0）。"""
+    if not handle:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    return kernel32.WaitForSingleObject(handle, 0) == 0
 
 
 def _is_corrupt_error(exc):
@@ -65,6 +105,8 @@ def _init_database():
 def main():
     instance_mutex = _acquire_single_instance()
     if instance_mutex is None:
+        # 已经有一个实例在托盘里运行：让它把面板弹出来（相当于“再次打开应用”）
+        _signal_existing_instance()
         return
 
     app = QApplication(sys.argv)
@@ -97,6 +139,19 @@ def main():
 
     tray = TrayApp(monitor)
     tray.show()
+
+    show_event = _create_show_event()
+
+    def _poll_show_signal():
+        if _consume_show_signal(show_event):
+            try:
+                tray._show_dashboard()
+            except Exception:
+                pass
+
+    show_timer = QTimer()
+    show_timer.timeout.connect(_poll_show_signal)
+    show_timer.start(300)
 
     exit_code = app.exec()
     ctypes.windll.kernel32.CloseHandle(instance_mutex)

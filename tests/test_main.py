@@ -62,5 +62,33 @@ class DatabaseInitTests(unittest.TestCase):
             sqlite3.DatabaseError("file is not a database")))
 
 
+class ShowDashboardSignalTests(unittest.TestCase):
+    @patch("main.ctypes.windll.kernel32")
+    def test_second_launch_signals_running_instance(self, kernel32):
+        kernel32.OpenEventW.return_value = 456
+
+        self.assertTrue(main._signal_existing_instance())
+
+        kernel32.SetEvent.assert_called_once_with(456)
+        kernel32.CloseHandle.assert_called_once_with(456)
+
+    @patch("main.ctypes.windll.kernel32")
+    def test_second_launch_without_event_returns_false(self, kernel32):
+        kernel32.OpenEventW.return_value = 0
+
+        self.assertFalse(main._signal_existing_instance())
+        kernel32.SetEvent.assert_not_called()
+
+    @patch("main.ctypes.windll.kernel32")
+    def test_show_signal_is_consumed(self, kernel32):
+        kernel32.WaitForSingleObject.return_value = 0
+        self.assertTrue(main._consume_show_signal(789))
+        kernel32.WaitForSingleObject.assert_called_once_with(789, 0)
+
+        kernel32.WaitForSingleObject.return_value = 258  # WAIT_TIMEOUT
+        self.assertFalse(main._consume_show_signal(789))
+        self.assertFalse(main._consume_show_signal(None))
+
+
 if __name__ == "__main__":
     unittest.main()
